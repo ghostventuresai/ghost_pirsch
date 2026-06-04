@@ -1,0 +1,986 @@
+package query
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gocarina/gocsv"
+	"github.com/pirsch-analytics/pirsch/v7/pkg"
+	"github.com/pirsch-analytics/pirsch/v7/pkg/db"
+	"github.com/pirsch-analytics/pirsch/v7/pkg/model"
+	"github.com/pirsch-analytics/pirsch/v7/pkg/reporting/dimensions"
+	"github.com/pirsch-analytics/pirsch/v7/pkg/reporting/metrics"
+	"github.com/pirsch-analytics/pirsch/v7/pkg/reporting/request"
+	"github.com/stretchr/testify/assert"
+)
+
+/*
+	TODO
+	- Growth
+	- Custom Metrics
+	- Comparison Mode
+	- Conversion Goals
+	- Tags Filter
+	- Tag Keys
+	- Tag Breakdown
+	- Session List
+	- Session Breakdown
+	- Funnel
+*/
+
+func TestQueryFromSessions(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Day{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+			metrics.PageViews{},
+			metrics.Sessions{},
+			metrics.Bounces{},
+			metrics.BounceRate{},
+			metrics.AvgSessionDuration{},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable)
+	assert.Empty(t, q.primaryFilter)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 3)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+
+	// result dimensions
+	assert.Len(t, r.Results, 2)
+	assert.Equal(t, from, r.Results[0].DimensionValues[0])
+
+	// result metrics row 0
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[0])
+	assert.Equal(t, uint64(3), r.Results[0].MetricValues[1])
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[2])
+	assert.Equal(t, int64(1), r.Results[0].MetricValues[3])
+	assert.Equal(t, 0.5, r.Results[0].MetricValues[4])
+	assert.InDelta(t, 150, r.Results[0].MetricValues[5], 0.001)
+
+	// result metrics row 1
+	assert.Equal(t, from.Add(time.Hour*24), r.Results[1].DimensionValues[0])
+	assert.Equal(t, uint64(2), r.Results[1].MetricValues[0])
+	assert.Equal(t, uint64(5), r.Results[1].MetricValues[1])
+	assert.Equal(t, uint64(3), r.Results[1].MetricValues[2])
+	assert.Equal(t, int64(2), r.Results[1].MetricValues[3])
+	assert.InDelta(t, 0.6666, r.Results[1].MetricValues[4], 0.001)
+	assert.InDelta(t, 60, r.Results[1].MetricValues[5], 0.001)
+}
+
+func TestQueryFromPageViews(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Path{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+			metrics.RelativeVisitors{},
+			metrics.PageViews{},
+			metrics.RelativeViews{},
+			metrics.Sessions{},
+			metrics.Bounces{},
+			metrics.BounceRate{},
+			//metrics.AvgTimeOnPage{}, // TODO
+		},
+		OrderBy: []request.OrderBy{
+			{Metric: metrics.PageViews{}},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable) // overwritten for subquery
+	assert.Equal(t, pkg.TableSessions, q.joinTable)
+	assert.Empty(t, q.primaryFilter)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 9)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+	assert.Equal(t, uint64(1), args[3])
+	assert.Equal(t, from, args[4])
+	assert.Equal(t, to, args[5])
+	assert.Equal(t, uint64(1), args[6])
+	assert.Equal(t, from, args[7])
+	assert.Equal(t, to, args[8])
+
+	// result
+	assert.Len(t, r.Results, 3)
+	assert.Len(t, r.Results[0].DimensionValues, 1)
+	assert.Len(t, r.Results[0].MetricValues, 7)
+	assert.Len(t, r.Results[1].DimensionValues, 1)
+	assert.Len(t, r.Results[1].MetricValues, 7)
+	assert.Len(t, r.Results[2].DimensionValues, 1)
+	assert.Len(t, r.Results[2].MetricValues, 7)
+
+	// result dimensions
+	assert.Equal(t, "/", r.Results[0].DimensionValues[0])
+	assert.Equal(t, "/pricing", r.Results[1].DimensionValues[0])
+	assert.Equal(t, "/landing", r.Results[2].DimensionValues[0])
+
+	// result metrics row 0
+	assert.Equal(t, uint64(4), r.Results[0].MetricValues[0])
+	assert.InDelta(t, 1, r.Results[0].MetricValues[1], 0.001)
+	assert.Equal(t, uint64(5), r.Results[0].MetricValues[2])
+	assert.InDelta(t, 0.625, r.Results[0].MetricValues[3], 0.001)
+	assert.Equal(t, uint64(5), r.Results[0].MetricValues[4])
+	assert.Equal(t, int64(3), r.Results[0].MetricValues[5])
+	assert.InDelta(t, 0.75, r.Results[0].MetricValues[6], 0.001)
+
+	// result metrics row 1
+	assert.Equal(t, uint64(2), r.Results[1].MetricValues[0])
+	assert.InDelta(t, 0.5, r.Results[1].MetricValues[1], 0.001)
+	assert.Equal(t, uint64(2), r.Results[1].MetricValues[2])
+	assert.InDelta(t, 0.25, r.Results[1].MetricValues[3], 0.001)
+	assert.Equal(t, uint64(2), r.Results[1].MetricValues[4])
+	assert.Equal(t, int64(0), r.Results[1].MetricValues[5])
+	assert.InDelta(t, 0, r.Results[1].MetricValues[6], 0.001)
+
+	// result metrics row 2
+	assert.Equal(t, uint64(1), r.Results[2].MetricValues[0])
+	assert.InDelta(t, 0.25, r.Results[2].MetricValues[1], 0.001)
+	assert.Equal(t, uint64(1), r.Results[2].MetricValues[2])
+	assert.InDelta(t, 0.125, r.Results[2].MetricValues[3], 0.001)
+	assert.Equal(t, uint64(1), r.Results[2].MetricValues[4])
+	assert.Equal(t, int64(0), r.Results[2].MetricValues[5])
+	assert.InDelta(t, 0, r.Results[2].MetricValues[6], 0.001)
+}
+
+func TestQueryFromEvents(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Event{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+			metrics.Events{},
+			metrics.CR{},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableEvents, q.primaryTable)
+	assert.Empty(t, q.primaryFilter)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 6)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+	assert.Equal(t, uint64(1), args[3])
+	assert.Equal(t, from, args[4])
+	assert.Equal(t, to, args[5])
+
+	// result
+	assert.Len(t, r.Results, 1)
+	assert.Len(t, r.Results[0].DimensionValues, 1)
+	assert.Len(t, r.Results[0].MetricValues, 3)
+	assert.Equal(t, "Contact Button", r.Results[0].DimensionValues[0])
+	assert.Equal(t, uint64(3), r.Results[0].MetricValues[0])
+	assert.Equal(t, uint64(3), r.Results[0].MetricValues[1])
+	assert.InDelta(t, 0.75, r.Results[0].MetricValues[2], 0.001)
+}
+
+func TestQueryFromSessionsFiltered(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Day{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+		},
+		Filter: []request.Filter{
+			{
+				Dimension: dimensions.EntryPath{},
+				Values:    []any{"/"},
+			},
+			{
+				Operator: request.OperatorOr,
+				Filter: []request.Filter{
+					{
+						Operator:  request.OperatorIs,
+						Dimension: dimensions.Path{},
+						Values:    []any{"/pricing", "/landing"},
+					},
+					{
+						Operator:  request.OperatorIs,
+						Dimension: dimensions.Referrer{},
+						Values:    []any{"https://duckduckgo.com"},
+					},
+				},
+			},
+			{
+				Dimension: dimensions.Platform{},
+				Values:    []any{0, 1},
+			},
+		},
+	}
+
+	// tables and filter
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable)
+	assert.Len(t, q.primaryFilter, 2)
+	assert.Equal(t, pkg.TableSessions, q.primaryFilter[0].table)
+	assert.Equal(t, dimensions.EntryPath{}, q.primaryFilter[0].filter.Dimension)
+	assert.Equal(t, []any{"/"}, q.primaryFilter[0].filter.Values)
+	assert.Len(t, q.subqueryFilter, 1)
+	assert.Equal(t, pkg.TablePageViews, q.subqueryFilter[0].table)
+	assert.Equal(t, request.OperatorOr, q.subqueryFilter[0].filter.Operator)
+	assert.Len(t, q.subqueryFilter[0].filter.Filter, 2)
+	assert.Equal(t, request.OperatorIs, q.subqueryFilter[0].filter.Filter[0].Operator)
+	assert.Equal(t, request.OperatorIs, q.subqueryFilter[0].filter.Filter[1].Operator)
+	assert.Equal(t, dimensions.Path{}, q.subqueryFilter[0].filter.Filter[0].Dimension)
+	assert.Equal(t, dimensions.Referrer{}, q.subqueryFilter[0].filter.Filter[1].Dimension)
+	assert.Equal(t, []any{"/pricing", "/landing"}, q.subqueryFilter[0].filter.Filter[0].Values)
+	assert.Equal(t, []any{"https://duckduckgo.com"}, q.subqueryFilter[0].filter.Filter[1].Values)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 10)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+	assert.Equal(t, "/", args[3])
+	assert.Equal(t, []any{0, 1}, args[4])
+	assert.Equal(t, uint64(1), args[5])
+	assert.Equal(t, from, args[6])
+	assert.Equal(t, to, args[7])
+	assert.Equal(t, []any{"/pricing", "/landing"}, args[8])
+	assert.Equal(t, "https://duckduckgo.com", args[9])
+
+	// result
+	assert.Len(t, r.Results, 2)
+	assert.Len(t, r.Results[0].DimensionValues, 1)
+	assert.Len(t, r.Results[0].MetricValues, 1)
+	assert.Len(t, r.Results[1].DimensionValues, 1)
+	assert.Len(t, r.Results[1].MetricValues, 1)
+	assert.Equal(t, from, r.Results[0].DimensionValues[0])
+	assert.Equal(t, from.Add(time.Hour*24), r.Results[1].DimensionValues[0])
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[0])
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[0])
+}
+
+func TestQueryFromPageViewsFiltered(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Path{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.PageViews{},
+		},
+		Filter: []request.Filter{
+			{
+				Dimension: dimensions.Path{},
+				Values:    []any{"/"},
+			},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TablePageViews, q.primaryTable)
+	assert.Len(t, q.primaryFilter, 1)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 4)
+
+	// result
+	assert.Len(t, r.Results, 1)
+	assert.Len(t, r.Results[0].DimensionValues, 1)
+	assert.Len(t, r.Results[0].MetricValues, 1)
+	assert.Equal(t, "/", r.Results[0].DimensionValues[0])
+	assert.Equal(t, uint64(5), r.Results[0].MetricValues[0])
+}
+
+func TestQueryFromEventsFiltered(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.EntryPath{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Entries{},
+			metrics.Visitors{},
+			metrics.EntryRate{},
+			//metrics.AvgTimeOnPage{}, // TODO
+		},
+		Filter: []request.Filter{
+			{
+				Dimension: dimensions.EntryPath{},
+				Values:    []any{"/"},
+			},
+			{
+				Dimension: dimensions.Event{},
+				Values:    []any{"Contact Button"},
+			},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable)
+	assert.Len(t, q.primaryFilter, 1)
+	assert.Len(t, q.subqueryFilter, 1)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 11)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+	assert.Equal(t, uint64(1), args[3])
+	assert.Equal(t, from, args[4])
+	assert.Equal(t, to, args[5])
+	assert.Equal(t, "/", args[6])
+	assert.Equal(t, uint64(1), args[7])
+	assert.Equal(t, from, args[8])
+	assert.Equal(t, to, args[9])
+	assert.Equal(t, "Contact Button", args[10])
+
+	// result
+	assert.Len(t, r.Results, 1)
+	assert.Len(t, r.Results[0].DimensionValues, 1)
+	assert.Len(t, r.Results[0].MetricValues, 3)
+	assert.Equal(t, "/", r.Results[0].DimensionValues[0])
+	assert.Equal(t, int64(2), r.Results[0].MetricValues[0])
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[1])
+	assert.InDelta(t, 0.4, r.Results[0].MetricValues[2], 0.001)
+}
+
+func TestQueryDimensionOnly(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Referrer{},
+		},
+		Filter: []request.Filter{
+			{
+				Operator:  request.OperatorContains,
+				Dimension: dimensions.Referrer{},
+				Values:    []any{"go"},
+			},
+		},
+		OrderBy: []request.OrderBy{
+			{
+				Dimension: dimensions.Referrer{},
+				Direction: request.DirectionASC,
+			},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable)
+	assert.Len(t, q.primaryFilter, 1)
+	assert.Len(t, q.subqueryFilter, 0)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 4)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+	assert.Equal(t, "%go%", args[3])
+
+	// result
+	assert.Len(t, r.Results, 2)
+	assert.Len(t, r.Results[0].DimensionValues, 1)
+	assert.Len(t, r.Results[0].MetricValues, 0)
+	assert.Equal(t, "https://duckduckgo.com", r.Results[0].DimensionValues[0])
+	assert.Equal(t, "https://google.com", r.Results[1].DimensionValues[0])
+}
+
+func TestQueryTime(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, _, _ := newQuery()
+	from := time.Date(2026, time.January, 2, 9, 0, 0, 0, time.UTC)
+	to := time.Date(2026, time.January, 2, 9, 30, 0, 0, time.UTC)
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:        from,
+			To:          to,
+			Timezone:    time.UTC,
+			IncludeTime: true,
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable)
+	assert.Empty(t, q.primaryFilter)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 3)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+
+	// result
+	assert.Len(t, r.Results, 1)
+	assert.Equal(t, uint64(1), r.Results[0].MetricValues[0])
+}
+
+func TestQueryLimit(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Day{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+			metrics.Bounces{},
+			metrics.BounceRate{},
+		},
+		Pagination: &request.Pagination{
+			Limit: 1,
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable)
+	assert.Empty(t, q.primaryFilter)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 3)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+
+	// result
+	assert.Len(t, r.Results, 1)
+	assert.Equal(t, from, r.Results[0].DimensionValues[0])
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[0])
+	assert.Equal(t, int64(1), r.Results[0].MetricValues[1])
+	assert.Equal(t, 0.5, r.Results[0].MetricValues[2])
+}
+
+func TestQueryOffsetLimit(t *testing.T) {
+	loadTestData(t, []string{
+		"scenario",
+		"simple bounced + event (non-interactive)",
+		"simple",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Day{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+			metrics.Bounces{},
+			metrics.BounceRate{},
+		},
+		Pagination: &request.Pagination{
+			Offset: 1,
+			Limit:  1,
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableSessions, q.primaryTable)
+	assert.Empty(t, q.primaryFilter)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 3)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+
+	// result
+	assert.Len(t, r.Results, 1)
+	assert.Equal(t, from.Add(time.Hour*24), r.Results[0].DimensionValues[0])
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[0])
+	assert.Equal(t, int64(2), r.Results[0].MetricValues[1])
+	assert.InDelta(t, 0.6666, r.Results[0].MetricValues[2], 0.001)
+}
+
+func TestQueryEventList(t *testing.T) {
+	loadTestData(t, []string{
+		"simple bounced + event (non-interactive)",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Event{},
+			dimensions.EventMeta{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+			metrics.Events{},
+		},
+		OrderBy: []request.OrderBy{
+			{
+				Metric: metrics.Events{},
+			},
+			{
+				Dimension: dimensions.Event{},
+				Direction: request.DirectionASC,
+			},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableEvents, q.primaryTable)
+	assert.Empty(t, q.primaryFilter)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 3)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+
+	// result dimensions and metrics
+	assert.Len(t, r.Results, 2)
+	assert.Len(t, r.Results[0].DimensionValues, 2)
+	assert.Len(t, r.Results[0].MetricValues, 2)
+	assert.Len(t, r.Results[1].DimensionValues, 2)
+	assert.Len(t, r.Results[1].MetricValues, 2)
+
+	// result row 0
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[0])
+	assert.Equal(t, uint64(2), r.Results[0].MetricValues[1])
+	assert.Equal(t, "Contact Button", r.Results[0].DimensionValues[0])
+	assert.Equal(t, `{"label":"Get in touch","position":"text"}`, r.Results[0].DimensionValues[1])
+
+	// result row 1
+	assert.Equal(t, uint64(1), r.Results[1].MetricValues[0])
+	assert.Equal(t, uint64(1), r.Results[1].MetricValues[1])
+	assert.Equal(t, "Contact Button", r.Results[1].DimensionValues[0])
+	assert.Equal(t, `{"ab-test":[2,5],"position":"hero"}`, r.Results[1].DimensionValues[1])
+}
+
+func TestQueryEventBreakdown(t *testing.T) {
+	loadTestData(t, []string{
+		"simple bounced + event (non-interactive)",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Event{},
+			dimensions.EventMeta{}, // same as EventMeta in this place
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+			//metrics.PageViews{}, // TODO does this still make sense?
+			metrics.CR{},
+			metrics.Events{},
+		},
+		Filter: []request.Filter{
+			{
+				Dimension: dimensions.Event{},
+				Values:    []any{"Contact Button"},
+			},
+			{
+				Dimension: dimensions.EventMetaKey{},
+				Values:    []any{"ab-test.0"},
+			},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableEvents, q.primaryTable)
+	assert.Len(t, q.primaryFilter, 2)
+	assert.Equal(t, []any{"Contact Button"}, q.primaryFilter[0].filter.Values)
+	assert.Equal(t, []any{"ab-test.0"}, q.primaryFilter[1].filter.Values)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 7)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+	assert.Equal(t, uint64(1), args[3])
+	assert.Equal(t, from, args[4])
+	assert.Equal(t, to, args[5])
+	assert.Equal(t, "Contact Button", args[6])
+
+	// result dimensions and metrics
+	assert.Len(t, r.Results, 1)
+	assert.Len(t, r.Results[0].DimensionValues, 2)
+	assert.Len(t, r.Results[0].MetricValues, 3)
+
+	// result row
+	assert.Equal(t, uint64(1), r.Results[0].MetricValues[0])
+	assert.InDelta(t, 0.3333, r.Results[0].MetricValues[1], 0.001)
+	assert.Equal(t, uint64(1), r.Results[0].MetricValues[2])
+	assert.Equal(t, "Contact Button", r.Results[0].DimensionValues[0])
+	assert.Equal(t, `{"ab-test":[2,5],"position":"hero"}`, r.Results[0].DimensionValues[1])
+}
+
+func TestQueryEventMetaDataFilter(t *testing.T) {
+	loadTestData(t, []string{
+		"simple bounced + event (non-interactive)",
+		"three page views + event",
+		"referrer reset",
+	})
+	q, from, to := newQuery()
+	req := request.Request{
+		SiteID: 1,
+		Period: request.Period{
+			From:     from,
+			To:       to,
+			Timezone: time.UTC,
+		},
+		Dimensions: []dimensions.Dimension{
+			dimensions.Event{},
+		},
+		Metrics: []metrics.Metric{
+			metrics.Visitors{},
+		},
+		Filter: []request.Filter{
+			{
+				Dimension:     dimensions.EventMeta{},
+				EventMetaPath: "position",
+				Values:        []any{"hero"},
+			},
+			{
+				Operator:      request.OperatorIsNot,
+				Dimension:     dimensions.EventMeta{},
+				EventMetaPath: "ab-test.0",
+				Values:        []any{1},
+			},
+		},
+	}
+
+	// tables
+	r := q.Run(req)
+	assert.Empty(t, r.Meta.Errors)
+	assert.Equal(t, pkg.TableEvents, q.primaryTable)
+	assert.Len(t, q.primaryFilter, 2)
+	assert.Equal(t, []any{"hero"}, q.primaryFilter[0].filter.Values)
+	assert.Equal(t, []any{1}, q.primaryFilter[1].filter.Values)
+	assert.Empty(t, q.subqueryFilter)
+
+	// query
+	query, args := q.buildQuery(req)
+	assert.NotEmpty(t, query)
+	assert.Len(t, args, 5)
+	assert.Equal(t, uint64(1), args[0])
+	assert.Equal(t, from, args[1])
+	assert.Equal(t, to, args[2])
+	assert.Equal(t, "hero", args[3])
+	assert.Equal(t, 1, args[4])
+
+	// result dimensions and metrics
+	assert.Len(t, r.Results, 1)
+	assert.Len(t, r.Results[0].DimensionValues, 1)
+	assert.Len(t, r.Results[0].MetricValues, 1)
+
+	// result row
+	assert.Equal(t, uint64(1), r.Results[0].MetricValues[0])
+	assert.Equal(t, "Contact Button", r.Results[0].DimensionValues[0])
+}
+
+func TestBuildQueryFilterJSONPath(t *testing.T) {
+	input := []string{
+		"field",
+		"foo.bar",
+		"foo.0.bar.9",
+	}
+	result := []string{
+		`."field"`,
+		`."foo"."bar"`,
+		`."foo"[1]."bar"[10]`,
+	}
+	q, _, _ := newQuery()
+
+	for i, in := range input {
+		assert.Equal(t, result[i], q.buildQueryFilterJSONPath(in))
+	}
+}
+
+func newQuery() (*Query, time.Time, time.Time) {
+	q := NewQuery(client)
+	from := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
+	return q, from, to
+}
+
+type sessionData struct {
+	model.Session
+	Scenario string `csv:"scenario"`
+}
+
+type pageViewData struct {
+	model.PageView
+	Scenario string `csv:"scenario"`
+	Tags     string `csv:"tags"`
+}
+
+type eventData struct {
+	model.Event
+	Scenario string `csv:"scenario"`
+	MetaData string `csv:"meta_data"`
+}
+
+func loadTestData(t *testing.T, scenarios []string) {
+	db.CleanupDB(t, client)
+
+	// load and store sessions
+	sessionsFile, err := os.ReadFile("../../../test/sessions.csv")
+	assert.NoError(t, err)
+	var sessionData []sessionData
+	assert.NoError(t, gocsv.UnmarshalBytes(sessionsFile, &sessionData))
+	sessions := make([]model.Session, 0, len(sessionData))
+
+	for _, s := range sessionData {
+		if len(scenarios) == 0 || slices.Contains(scenarios, s.Scenario) {
+			sessions = append(sessions, s.Session)
+		}
+	}
+
+	assert.NoError(t, client.SaveSessions(context.Background(), sessions))
+
+	// load and store page views
+	pageViewsFile, err := os.ReadFile("../../../test/page_views.csv")
+	assert.NoError(t, err)
+	var pageViewData []pageViewData
+	assert.NoError(t, gocsv.UnmarshalBytes(pageViewsFile, &pageViewData))
+	pageViews := make([]model.PageView, 0, len(pageViewData))
+
+	for _, pv := range pageViewData {
+		if len(scenarios) == 0 || slices.Contains(scenarios, pv.Scenario) {
+			pageViews = append(pageViews, pv.PageView)
+
+			if pv.Tags != "" {
+				var tags map[string]string
+
+				if err := json.Unmarshal([]byte(pv.Tags), &tags); err != nil {
+					t.Fatal(err)
+				}
+
+				pageViews[len(pageViews)-1].Tags = tags
+			}
+		}
+	}
+
+	assert.NoError(t, client.SavePageViews(context.Background(), pageViews))
+
+	// load and store events
+	eventsFile, err := os.ReadFile("../../../test/events.csv")
+	assert.NoError(t, err)
+	var eventData []eventData
+	assert.NoError(t, gocsv.UnmarshalBytes(eventsFile, &eventData))
+	events := make([]model.Event, 0, len(eventData))
+
+	for _, e := range eventData {
+		if len(scenarios) == 0 || slices.Contains(scenarios, e.Scenario) {
+			events = append(events, e.Event)
+
+			if e.MetaData != "" {
+				var metaData map[string]any
+
+				if err := json.Unmarshal([]byte(e.MetaData), &metaData); err != nil {
+					t.Fatal(err)
+				}
+
+				events[len(events)-1].MetaData = metaData
+			}
+		}
+	}
+
+	assert.NoError(t, client.SaveEvents(context.Background(), events))
+}
